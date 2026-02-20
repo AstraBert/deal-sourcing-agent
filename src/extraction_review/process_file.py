@@ -12,9 +12,17 @@ from workflows.events import Event, StartEvent, StopEvent
 from workflows.resource import Resource, ResourceConfig
 
 from .clients import agent_name, get_llama_cloud_client, project_id
-from .config import EXTRACTED_DATA_COLLECTION, ExtractConfig, get_extraction_schema
+from .config import (
+    EXTRACTED_DATA_COLLECTION,
+    ClassifyConfig,
+    ExtractConfig,
+    get_extraction_schema,
+)
 
 logger = logging.getLogger(__name__)
+
+DISCRIMINATOR_FIELD = "deal_type"
+DEAL_TYPES = ["buyout", "growth", "minority"]
 
 
 class FileEvent(StartEvent):
@@ -25,6 +33,16 @@ class FileEvent(StartEvent):
 class Status(Event):
     level: Literal["info", "warning", "error"]
     message: str
+
+
+class ClassifyJobStartedEvent(Event):
+    pass
+
+
+class ClassifiedEvent(Event):
+    deal_type: str
+    confidence: float
+    reasoning: str
 
 
 class ExtractJobStartedEvent(Event):
@@ -41,77 +59,180 @@ class ExtractedInvalidEvent(Event):
     data: ExtractedData[dict[str, Any]]
 
 
-class ExtractionState(BaseModel):
+class DealProcessingState(BaseModel):
     file_id: str | None = None
     filename: str | None = None
     file_hash: str | None = None
+    classify_job_id: str | None = None
+    deal_type: str | None = None
     extract_job_id: str | None = None
 
 
 class ProcessFileWorkflow(Workflow):
-    """Extract structured data from a document and save it for review."""
+    """Classify and extract key metrics from private equity deal memos.
+
+    This workflow first identifies the deal type (buyout, growth, or minority),
+    then extracts relevant financial metrics using a schema tailored to that deal type.
+    """
+
+    @step()
+    async def start_classification(
+        self,
+        event: FileEvent,
+        ctx: Context[DealProcessingState],
+        llama_cloud_client: Annotated[
+            AsyncLlamaCloud, Resource(get_llama_cloud_client)
+        ],
+        classify_config: Annotated[
+            ClassifyConfig,
+            ResourceConfig(
+                config_file="configs/config.json",
+                path_selector="classify",
+                label="Deal Classification",
+                description="Rules for identifying deal types: buyout, growth, or minority",
+            ),
+        ],
+    ) -> ClassifyJobStartedEvent:
+        """Identify the deal type from the document."""
+        file_id = event.file_id
+        logger.info(f"Processing deal document {file_id}")
+
+        # Get file metadata
+        files = await llama_cloud_client.files.query(
+            filter=Filter(file_ids=[file_id])
+        )
+        file_metadata = files.items[0]
+        filename = file_metadata.name
+
+        ctx.write_event_to_stream(
+            Status(level="info", message=f"Classifying deal: {filename}")
+        )
+
+        # Start classification job
+        rules = [rule.model_dump() for rule in classify_config.rules]
+        classify_job = await llama_cloud_client.classifier.jobs.create(
+            file_ids=[file_id],
+            rules=rules,
+            mode=classify_config.settings.mode,
+            parsing_configuration=classify_config.settings.parsing_config.model_dump(
+                exclude_none=True
+            ),
+        )
+
+        file_hash = event.file_hash or file_metadata.external_file_id
+
+        async with ctx.store.edit_state() as state:
+            state.file_id = file_id
+            state.filename = filename
+            state.file_hash = file_hash
+            state.classify_job_id = classify_job.id
+
+        return ClassifyJobStartedEvent()
+
+    @step()
+    async def complete_classification(
+        self,
+        event: ClassifyJobStartedEvent,
+        ctx: Context[DealProcessingState],
+        llama_cloud_client: Annotated[
+            AsyncLlamaCloud, Resource(get_llama_cloud_client)
+        ],
+    ) -> ClassifiedEvent:
+        """Wait for classification to complete and determine the deal type."""
+        state = await ctx.store.get_state()
+        if state.classify_job_id is None:
+            raise ValueError("Classify job ID cannot be null")
+
+        await llama_cloud_client.classifier.wait_for_completion(state.classify_job_id)
+        results = await llama_cloud_client.classifier.jobs.get_results(
+            state.classify_job_id
+        )
+
+        item = results.items[0]
+        if item.result is None:
+            raise ValueError(f"Classification failed for file {state.filename}")
+
+        deal_type = item.result.type
+        confidence = item.result.confidence
+        reasoning = item.result.reasoning or ""
+
+        logger.info(f"Deal classified as {deal_type} (confidence: {confidence:.0%})")
+        ctx.write_event_to_stream(
+            Status(
+                level="info",
+                message=f"Deal identified as {deal_type} ({confidence:.0%} confidence)",
+            )
+        )
+
+        async with ctx.store.edit_state() as state:
+            state.deal_type = deal_type
+
+        return ClassifiedEvent(
+            deal_type=deal_type, confidence=confidence, reasoning=reasoning
+        )
 
     @step()
     async def start_extraction(
         self,
-        event: FileEvent,
-        ctx: Context[ExtractionState],
+        event: ClassifiedEvent,
+        ctx: Context[DealProcessingState],
         llama_cloud_client: Annotated[
             AsyncLlamaCloud, Resource(get_llama_cloud_client)
         ],
-        extract_config: Annotated[
+        buyout_config: Annotated[
             ExtractConfig,
             ResourceConfig(
                 config_file="configs/config.json",
-                path_selector="extract",
-                label="Extraction Settings",
-                description="Configuration for document extraction quality and features",
+                path_selector="extract-buyout",
+                label="Buyout Extraction",
+                description="Schema for extracting metrics from buyout deals",
+            ),
+        ],
+        growth_config: Annotated[
+            ExtractConfig,
+            ResourceConfig(
+                config_file="configs/config.json",
+                path_selector="extract-growth",
+                label="Growth Extraction",
+                description="Schema for extracting metrics from growth deals",
+            ),
+        ],
+        minority_config: Annotated[
+            ExtractConfig,
+            ResourceConfig(
+                config_file="configs/config.json",
+                path_selector="extract-minority",
+                label="Minority Extraction",
+                description="Schema for extracting metrics from minority deals",
             ),
         ],
     ) -> ExtractJobStartedEvent:
-        """Start extraction job for the document."""
-        file_id = event.file_id
-        logger.info(f"Running file {file_id}")
+        """Start extraction with the schema appropriate for the deal type."""
+        state = await ctx.store.get_state()
+        deal_type = event.deal_type
 
-        # Get file metadata
-        try:
-            files = await llama_cloud_client.files.query(
-                filter=Filter(file_ids=[file_id])
-            )
-            file_metadata = files.items[0]
-            filename = file_metadata.name
-        except Exception as e:
-            logger.error(f"Error fetching file metadata {file_id}: {e}", exc_info=True)
-            ctx.write_event_to_stream(
-                Status(
-                    level="error",
-                    message=f"Error fetching file metadata {file_id}: {e}",
-                )
-            )
-            raise e
+        # Select the appropriate extraction config
+        config_map = {
+            "buyout": buyout_config,
+            "growth": growth_config,
+            "minority": minority_config,
+        }
+        extract_config = config_map.get(deal_type)
+        if extract_config is None:
+            raise ValueError(f"Unknown deal type: {deal_type}")
 
-        # Start extraction job
-        logger.info(f"Extracting data from file {filename}")
         ctx.write_event_to_stream(
-            Status(level="info", message=f"Extracting data from file {filename}")
+            Status(level="info", message=f"Extracting {deal_type} deal metrics")
         )
 
         extract_job = await llama_cloud_client.extraction.run(
             config=extract_config.settings.model_dump(),
             data_schema=extract_config.json_schema,
-            file_id=file_id,
+            file_id=state.file_id,
             project_id=project_id,
         )
 
-        # Use file_hash from the event (computed by UI from file content)
-        # or fall back to external_file_id from file metadata for deduplication
-        file_hash = event.file_hash or file_metadata.external_file_id
-
-        # Save state (mutation at end of step)
         async with ctx.store.edit_state() as state:
-            state.file_id = file_id
-            state.filename = filename
-            state.file_hash = file_hash
             state.extract_job_id = extract_job.id
 
         return ExtractJobStartedEvent()
@@ -120,31 +241,53 @@ class ProcessFileWorkflow(Workflow):
     async def complete_extraction(
         self,
         event: ExtractJobStartedEvent,
-        ctx: Context[ExtractionState],
+        ctx: Context[DealProcessingState],
         llama_cloud_client: Annotated[
             AsyncLlamaCloud, Resource(get_llama_cloud_client)
         ],
-        extract_config: Annotated[
+        buyout_config: Annotated[
             ExtractConfig,
             ResourceConfig(
                 config_file="configs/config.json",
-                path_selector="extract",
-                label="Extraction Settings",
-                description="Configuration for document extraction quality and features",
+                path_selector="extract-buyout",
+                label="Buyout Extraction",
+                description="Schema for extracting metrics from buyout deals",
+            ),
+        ],
+        growth_config: Annotated[
+            ExtractConfig,
+            ResourceConfig(
+                config_file="configs/config.json",
+                path_selector="extract-growth",
+                label="Growth Extraction",
+                description="Schema for extracting metrics from growth deals",
+            ),
+        ],
+        minority_config: Annotated[
+            ExtractConfig,
+            ResourceConfig(
+                config_file="configs/config.json",
+                path_selector="extract-minority",
+                label="Minority Extraction",
+                description="Schema for extracting metrics from minority deals",
             ),
         ],
     ) -> StopEvent:
         """Wait for extraction to complete, validate results, and save for review."""
         state = await ctx.store.get_state()
         if state.extract_job_id is None:
-            raise ValueError("Job ID cannot be null when waiting for its completion")
+            raise ValueError("Extract job ID cannot be null")
 
-        # Wait for extraction job to complete
+        config_map = {
+            "buyout": buyout_config,
+            "growth": growth_config,
+            "minority": minority_config,
+        }
+        extract_config = config_map[state.deal_type]
+
         await llama_cloud_client.extraction.jobs.wait_for_completion(
             state.extract_job_id
         )
-
-        # Get extraction result
         extracted_result = await llama_cloud_client.extraction.jobs.get_result(
             state.extract_job_id
         )
@@ -152,15 +295,16 @@ class ProcessFileWorkflow(Workflow):
             run_id=extracted_result.run_id
         )
 
-        # Validate and parse extraction result
         extracted_event: ExtractedEvent | ExtractedInvalidEvent
         try:
             logger.info(
                 f"Extracted data: {json.dumps(extracted_result.model_dump(), indent=2)}"
             )
-            # Create dynamic Pydantic model from JSON schema
-            schema_class = get_extraction_schema(extract_config.json_schema)
-            # Use from_extraction_result for proper metadata extraction
+            schema_class = get_extraction_schema(
+                extract_config.json_schema,
+                discriminator_field=DISCRIMINATOR_FIELD,
+                discriminator_value=state.deal_type,
+            )
             data = ExtractedData.from_extraction_result(
                 result=extract_run,
                 schema=schema_class,
@@ -172,54 +316,35 @@ class ProcessFileWorkflow(Workflow):
         except InvalidExtractionData as e:
             logger.error(f"Error validating extracted data: {e}", exc_info=True)
             extracted_event = ExtractedInvalidEvent(data=e.invalid_item)
-        except Exception as e:
-            logger.error(
-                f"Error extracting data from file {state.filename}: {e}",
-                exc_info=True,
-            )
-            ctx.write_event_to_stream(
-                Status(
-                    level="error",
-                    message=f"Error extracting data from file {state.filename}: {e}",
-                )
-            )
-            raise e
 
-        # Stream the extracted event to client
         ctx.write_event_to_stream(extracted_event)
 
         # Save extracted data for review
         extracted_data = extracted_event.data
         data_dict = extracted_data.model_dump()
-        # Remove past data when reprocessing the same file
+
         if extracted_data.file_hash is not None:
             delete_result = await llama_cloud_client.beta.agent_data.delete_by_query(
                 deployment_name=agent_name or "_public",
                 collection=EXTRACTED_DATA_COLLECTION,
-                filter={
-                    "file_hash": {
-                        "eq": extracted_data.file_hash,
-                    },
-                },
+                filter={"file_hash": {"eq": extracted_data.file_hash}},
             )
             if delete_result.deleted_count > 0:
                 logger.info(
                     f"Removed {delete_result.deleted_count} existing record(s) "
                     f"for file {extracted_data.file_name}"
                 )
-        # finally, save the new data
+
         item = await llama_cloud_client.beta.agent_data.agent_data(
             data=data_dict,
             deployment_name=agent_name or "_public",
             collection=EXTRACTED_DATA_COLLECTION,
         )
-        logger.info(
-            f"Recorded extracted data for file {extracted_data.file_name or ''}"
-        )
+        logger.info(f"Saved deal metrics for {extracted_data.file_name or ''}")
         ctx.write_event_to_stream(
             Status(
                 level="info",
-                message=f"Recorded extracted data for file {extracted_data.file_name or ''}",
+                message=f"Saved {state.deal_type} deal metrics for {extracted_data.file_name or ''}",
             )
         )
         return StopEvent(result=item.id)

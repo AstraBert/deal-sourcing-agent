@@ -1,27 +1,212 @@
 {
-  "extract": {
+  "classify": {
+    "rules": [
+      {
+        "type": "buyout",
+        "description": "Full acquisition or majority control deals with mature companies. Characterized by focus on EBITDA, leverage ratios, debt financing, and operational improvement. Often involves industrial, manufacturing, or established service businesses with stable cash flows."
+      },
+      {
+        "type": "growth",
+        "description": "Significant equity investment (typically 30-49%) in high-growth companies. Focus on ARR/MRR metrics, revenue growth rates, and path to profitability. Usually software, tech, or other scalable business models with strong growth trajectories."
+      },
+      {
+        "type": "minority",
+        "description": "Minority stake investment (typically under 30%) in early-to-mid stage companies. Founders retain control. Focus on ARR, MRR, growth metrics, and gross margins. Common in SaaS, healthcare tech, and other high-growth sectors."
+      }
+    ],
+    "settings": {
+      "mode": "FAST",
+      "parsing_config": {
+        "lang": "en",
+        "max_pages": 5
+      }
+    }
+  },
+  "extract-buyout": {
     "json_schema": {
       "type": "object",
       "properties": {
-        "document_type": {
-          "type": "string",
-          "description": "An overarching category for the type of document (e.g. invoice, purchase order, etc.)"
+        "company_name": {
+          "type": ["string", "null"],
+          "description": "Name of the target company"
         },
-        "summary": {
-          "type": "string",
-          "description": "A 2-3 sentence summary describing the content of the document"
+        "deal_summary": {
+          "type": ["string", "null"],
+          "description": "Brief description of the deal and investment thesis"
         },
-        "key_points": {
+        "revenue": {
+          "type": ["string", "null"],
+          "description": "Annual revenue (LTM or current), e.g., '$185M'"
+        },
+        "ebitda": {
+          "type": ["string", "null"],
+          "description": "EBITDA figure, e.g., '$42M'"
+        },
+        "ebitda_margin": {
+          "type": ["string", "null"],
+          "description": "EBITDA margin as percentage, e.g., '22.7%'"
+        },
+        "revenue_growth": {
+          "type": ["string", "null"],
+          "description": "Year-over-year revenue growth rate, e.g., '4.1% YoY'"
+        },
+        "net_debt": {
+          "type": ["string", "null"],
+          "description": "Net debt amount and leverage ratio, e.g., '$110M (2.6x EBITDA)'"
+        },
+        "entry_multiple": {
+          "type": ["string", "null"],
+          "description": "Entry valuation multiple, e.g., '7.5x EV/EBITDA'"
+        },
+        "target_irr": {
+          "type": ["string", "null"],
+          "description": "Target internal rate of return, e.g., '18% IRR'"
+        },
+        "investment_considerations": {
           "type": "array",
           "items": { "type": "string" },
-          "description": "A list of key points or insights from the document"
+          "description": "Key value creation levers and investment considerations"
         }
       },
-      "required": ["document_type", "summary", "key_points"]
+      "required": ["company_name", "deal_summary", "revenue", "ebitda", "ebitda_margin", "revenue_growth", "net_debt", "entry_multiple", "target_irr", "investment_considerations"]
     },
     "settings": {
       "extraction_mode": "PREMIUM",
-      "system_prompt": null,
+      "system_prompt": "Extract key financial metrics and deal terms from this private equity buyout deal memo. Focus on revenue, EBITDA, margins, debt levels, and valuation multiples.",
+      "citation_bbox": true,
+      "use_reasoning": false,
+      "cite_sources": true,
+      "confidence_scores": true
+    }
+  },
+  "extract-growth": {
+    "json_schema": {
+      "type": "object",
+      "properties": {
+        "company_name": {
+          "type": ["string", "null"],
+          "description": "Name of the target company"
+        },
+        "deal_summary": {
+          "type": ["string", "null"],
+          "description": "Brief description of the deal and investment thesis"
+        },
+        "arr": {
+          "type": ["string", "null"],
+          "description": "Annual Recurring Revenue, e.g., '$22M'"
+        },
+        "mrr": {
+          "type": ["string", "null"],
+          "description": "Monthly Recurring Revenue, e.g., '$1.83M'"
+        },
+        "arr_growth": {
+          "type": ["string", "null"],
+          "description": "Year-over-year ARR growth rate, e.g., '68%'"
+        },
+        "gross_margin": {
+          "type": ["string", "null"],
+          "description": "Gross margin percentage, e.g., '74%'"
+        },
+        "ebitda": {
+          "type": ["string", "null"],
+          "description": "EBITDA figure (may be negative for growth stage), e.g., '-$3.1M'"
+        },
+        "net_debt": {
+          "type": ["string", "null"],
+          "description": "Net debt or leverage status, e.g., 'None' or '$50M'"
+        },
+        "stake_size": {
+          "type": ["string", "null"],
+          "description": "Ownership percentage being acquired, e.g., '35%'"
+        },
+        "investment_amount": {
+          "type": ["string", "null"],
+          "description": "Amount being invested, e.g., '$25M'"
+        },
+        "valuation_multiple": {
+          "type": ["string", "null"],
+          "description": "Entry valuation multiple, e.g., '10x ARR'"
+        },
+        "investment_considerations": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Key growth drivers and investment considerations"
+        }
+      },
+      "required": ["company_name", "deal_summary", "arr", "mrr", "arr_growth", "gross_margin", "ebitda", "net_debt", "stake_size", "investment_amount", "valuation_multiple", "investment_considerations"]
+    },
+    "settings": {
+      "extraction_mode": "PREMIUM",
+      "system_prompt": "Extract key financial metrics and deal terms from this private equity growth investment memo. Focus on ARR, MRR, growth rates, margins, and investment terms.",
+      "citation_bbox": true,
+      "use_reasoning": false,
+      "cite_sources": true,
+      "confidence_scores": true
+    }
+  },
+  "extract-minority": {
+    "json_schema": {
+      "type": "object",
+      "properties": {
+        "company_name": {
+          "type": ["string", "null"],
+          "description": "Name of the target company"
+        },
+        "deal_summary": {
+          "type": ["string", "null"],
+          "description": "Brief description of the deal and investment thesis"
+        },
+        "arr": {
+          "type": ["string", "null"],
+          "description": "Annual Recurring Revenue, e.g., '$22M'"
+        },
+        "mrr": {
+          "type": ["string", "null"],
+          "description": "Monthly Recurring Revenue, e.g., '$1.83M'"
+        },
+        "arr_growth": {
+          "type": ["string", "null"],
+          "description": "Year-over-year ARR growth rate, e.g., '68%'"
+        },
+        "gross_margin": {
+          "type": ["string", "null"],
+          "description": "Gross margin percentage, e.g., '74%'"
+        },
+        "ebitda": {
+          "type": ["string", "null"],
+          "description": "EBITDA figure (may be negative for early stage), e.g., '-$3.1M (investing phase)'"
+        },
+        "net_debt": {
+          "type": ["string", "null"],
+          "description": "Net debt or leverage status, e.g., 'None'"
+        },
+        "stake_size": {
+          "type": ["string", "null"],
+          "description": "Minority ownership percentage, e.g., '20%'"
+        },
+        "investment_amount": {
+          "type": ["string", "null"],
+          "description": "Amount being invested, e.g., '$15M'"
+        },
+        "valuation_multiple": {
+          "type": ["string", "null"],
+          "description": "Entry valuation multiple, e.g., '8x ARR'"
+        },
+        "target_mom": {
+          "type": ["string", "null"],
+          "description": "Target multiple on money, e.g., '3.5-4.5x MoM'"
+        },
+        "investment_considerations": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Key diligence focus areas and investment considerations"
+        }
+      },
+      "required": ["company_name", "deal_summary", "arr", "mrr", "arr_growth", "gross_margin", "ebitda", "net_debt", "stake_size", "investment_amount", "valuation_multiple", "target_mom", "investment_considerations"]
+    },
+    "settings": {
+      "extraction_mode": "PREMIUM",
+      "system_prompt": "Extract key financial metrics and deal terms from this private equity minority investment memo. Focus on ARR, MRR, growth rates, margins, and investment terms for this minority stake deal.",
       "citation_bbox": true,
       "use_reasoning": false,
       "cite_sources": true,
@@ -30,10 +215,6 @@
   },
   "split": {
     "categories": [],
-    "settings": {}
-  },
-  "classify": {
-    "rules": [],
     "settings": {}
   },
   "parse": {

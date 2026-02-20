@@ -31,11 +31,33 @@ from workflows.events import StartEvent
 # </edit>
 
 
-def get_extraction_schema() -> dict:
-    """Load the extraction schema from the unified config file."""
+def get_union_schema() -> dict:
+    """Load and build the union schema from config for all deal types."""
     config_path = Path(__file__).parent.parent / "configs" / "config.json"
     config = json.loads(config_path.read_text())
-    return config["extract"]["json_schema"]
+    # Build expected union schema with discriminator
+    schemas = {
+        "buyout": config["extract-buyout"]["json_schema"],
+        "growth": config["extract-growth"]["json_schema"],
+        "minority": config["extract-minority"]["json_schema"],
+    }
+    # Collect all properties from all schemas
+    all_properties = {}
+    for schema in schemas.values():
+        for prop_name, prop_def in schema.get("properties", {}).items():
+            if prop_name not in all_properties:
+                all_properties[prop_name] = prop_def
+    # Add discriminator
+    all_properties["deal_type"] = {
+        "type": "string",
+        "enum": ["buyout", "growth", "minority"],
+        "description": "Type of document that was extracted",
+    }
+    return {
+        "type": "object",
+        "properties": all_properties,
+        "required": ["deal_type"],
+    }
 
 
 @pytest.mark.asyncio
@@ -72,7 +94,17 @@ async def test_metadata_workflow() -> None:
     result = await metadata_workflow.run(start_event=StartEvent())
     assert isinstance(result, MetadataResponse)
     assert result.extracted_data_collection == EXTRACTED_DATA_COLLECTION
-    assert result.json_schema == get_extraction_schema()
+    # Verify multi-schema structure
+    assert result.discriminator_field == "deal_type"
+    assert result.schemas is not None
+    assert set(result.schemas.keys()) == {"buyout", "growth", "minority"}
+    # Verify union schema has discriminator
+    assert "deal_type" in result.json_schema["properties"]
+    assert result.json_schema["properties"]["deal_type"]["enum"] == [
+        "buyout",
+        "growth",
+        "minority",
+    ]
 
 
 # </adapt>
