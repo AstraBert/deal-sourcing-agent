@@ -38,4 +38,3 @@ package-lock.json
 workflows.db
 workflows.json
 logs.jsonl
-data/
